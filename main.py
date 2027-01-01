@@ -10,6 +10,7 @@ import math
 import os
 import random
 import sys
+import time
 
 import pygame
 
@@ -18,7 +19,7 @@ SEA_W, SEA_H = 5600, 4000
 ISLE_W, ISLE_H = 2800, 2200
 GRID = 10              # pixel per cella del terreno
 RX, RY = 1050, 830     # semiassi dell'isola esplorabile
-DAY = 240              # secondi per un giorno intero
+DAY = 480              # secondi di gioco per un giorno intero (8 minuti)
 ISLE_C = (ISLE_W / 2, ISLE_H / 2)
 # nell'APK salva nella cartella privata, che resta anche dopo un aggiornamento
 SAVE_DIR = ((os.environ.get("ANDROID_PRIVATE") if "ANDROID_ARGUMENT" in os.environ else None)
@@ -48,14 +49,29 @@ ISLANDS = [
 FINAL = len(ISLANDS) - 1
 START = (1628, 2868)
 
-# nome: (velocita nave, forza onde, intensita mostri)
+# nome: (velocita nave, forza onde, intensita mostri, nuvole, pioggia, nebbia)
 WEATHER = {
-    "Mare calmo": (1.0, 0, 0.6),
-    "Vento forte": (1.2, 25, 0.8),
-    "Pioggia": (0.9, 15, 1.0),
-    "Nebbia": (0.8, 0, 1.2),
-    "TEMPESTA": (0.65, 70, 1.7),
+    "Mare calmo": (1.0, 0, 0.6, 0.0, 0.0, 0.0),
+    "Vento forte": (1.2, 25, 0.8, 0.25, 0.0, 0.0),
+    "Nuvoloso": (1.05, 10, 0.8, 0.7, 0.0, 0.0),
+    "Pioggia": (0.9, 18, 1.0, 0.85, 0.55, 0.05),
+    "Nebbia": (0.8, 0, 1.2, 0.45, 0.0, 1.0),
+    "TEMPESTA": (0.65, 70, 1.7, 1.0, 1.0, 0.05),
 }
+WX_KEYS = ("speed", "waves", "danger", "cloud", "rain", "fog")
+# il tempo evolve per gradi: da ogni condizione si passa solo a quelle vicine (nome, probabilita)
+NEXT_WEATHER = {
+    "Mare calmo": (("Mare calmo", 30), ("Vento forte", 30), ("Nuvoloso", 30), ("Nebbia", 10)),
+    "Vento forte": (("Mare calmo", 45), ("Nuvoloso", 55)),
+    "Nuvoloso": (("Mare calmo", 35), ("Vento forte", 20), ("Pioggia", 45)),
+    "Pioggia": (("Nuvoloso", 60), ("TEMPESTA", 40)),
+    "TEMPESTA": (("Pioggia", 100),),
+    "Nebbia": (("Mare calmo", 70), ("Nuvoloso", 30)),
+}
+WEATHER_NEWS = {"Mare calmo": "Il cielo si rasserena", "Vento forte": "Si alza il vento",
+                "Nuvoloso": "Arrivano le nuvole", "Pioggia": "Comincia a piovere",
+                "Nebbia": "Sale la nebbia", "TEMPESTA": "Tempesta in arrivo!"}
+
 
 RIDDLES = [
     ("Ho citta senza case, fiumi senza acqua e monti senza alberi. Cosa sono?",
@@ -193,10 +209,10 @@ def paint(hm, seed, volcano=False, alpha=False):
     return pygame.image.fromstring(bytes(buf), (w, h), "RGBA")
 
 
-# (ora 0..1, colore della luce)
-SKY = [(0.00, (255, 214, 190)), (0.10, (255, 255, 255)), (0.48, (255, 250, 238)),
-       (0.60, (255, 172, 118)), (0.70, (72, 86, 148)), (0.90, (62, 76, 138)),
-       (1.00, (255, 214, 190))]
+# (ora del giorno, colore della luce)
+SKY = [(0, (58, 70, 128)), (4.5, (66, 76, 132)), (6, (196, 140, 150)), (7, (255, 196, 152)),
+       (8.5, (255, 236, 214)), (11, (255, 255, 255)), (15, (255, 250, 236)), (17.5, (255, 214, 160)),
+       (19, (255, 152, 108)), (20, (160, 108, 140)), (21.5, (74, 84, 142)), (24, (58, 70, 128))]
 
 
 # ---------------------------------------------------------------- ENIGMI
@@ -391,6 +407,7 @@ class Game:
         self.clock = pygame.time.Clock()
         self.fonts = {}
         self.cache = {}
+        self.real_time = False   # True = segue l'orologio del telefono
         self.parts, self.wake = [], []
         self.fingers = {}          # id dito -> "joy" / altro
         self.joy = (0.0, 0.0)
@@ -409,17 +426,20 @@ class Game:
         self.facing = (1.0, 0.0)
         self.bullets, self.spears, self.monsters, self.natives = [], [], [], []
         self.cool, self.blade_t, self.safe = 0, 0, 0
-        self.weather, self.weather_t = "Mare calmo", 25
+        self.weather, self.weather_t = "Mare calmo", 40
+        self.wx = dict(zip(WX_KEYS, WEATHER["Mare calmo"]))
+        self.flash = 0
         self.isle = None
         self.time = 0
-        self.day = DAY * 0.18
+        self.day = DAY * 9 / 24        # si parte alle 9 del mattino
         self.dash_t, self.dash_cool, self.shake = 0, 0, 0
         self.floats, self.steps = [], []
         self.parts, self.wake = [], []
 
     def save(self):
         data = {"hp": self.hp, "hull": self.hull, "ammo": self.ammo, "gold": self.gold,
-                "seals": list(self.seals), "taken": list(self.taken), "ship": self.ship}
+                "seals": list(self.seals), "taken": list(self.taken), "ship": self.ship, "day": self.day,
+                "weather": self.weather, "real_time": self.real_time}
         try:
             with open(SAVE_FILE, "w") as f:
                 json.dump(data, f)
@@ -434,6 +454,11 @@ class Game:
             for k in ("hp", "hull", "ammo", "gold", "ship"):
                 setattr(self, k, d[k])
             self.seals, self.taken = set(d["seals"]), set(d["taken"])
+            self.day = d.get("day", self.day)
+            self.real_time = d.get("real_time", self.real_time)
+            if d.get("weather") in WEATHER:
+                self.weather = d["weather"]
+                self.wx = dict(zip(WX_KEYS, WEATHER[self.weather]))
             return True
         except (OSError, ValueError, KeyError):
             return False
@@ -633,8 +658,45 @@ class Game:
         self.floats.append([p[0], p[1] - 40, str(text), color, 1.1])
         del self.floats[:-12]
 
-    def phase(self):
-        return (self.day / DAY) % 1.0
+    def hour(self):
+        if self.real_time:
+            now = time.localtime()
+            return now.tm_hour + now.tm_min / 60
+        return (self.day / DAY * 24) % 24
+
+    def is_night(self):
+        return not 5.8 <= self.hour() < 20
+
+    def clock_text(self):
+        minutes = int(self.hour() * 60 + 1e-6)
+        return f"{minutes // 60 % 24:02d}:{minutes % 60 // 10 * 10:02d}"
+
+    def set_weather(self, name):
+        if name != self.weather:
+            self.say(WEATHER_NEWS[name])
+        self.weather = name
+
+    def update_weather(self, dt):
+        self.weather_t -= dt
+        if self.weather_t <= 0:
+            names, odds = zip(*NEXT_WEATHER[self.weather])
+            odds = list(odds)
+            if 4 <= self.hour() < 9 and "Nebbia" in names:   # la nebbia ama il mattino
+                odds[names.index("Nebbia")] *= 4
+            self.set_weather(random.choices(names, weights=odds)[0])
+            self.weather_t = random.uniform(35, 70)
+        k = min(1, dt / 7)                       # passaggio graduale
+        for key, target in zip(WX_KEYS, WEATHER[self.weather]):
+            self.wx[key] += (target - self.wx[key]) * k
+        self.flash -= dt
+        if self.wx["rain"] > 0.8 and random.random() < dt * 0.12:
+            self.flash = 0.35
+            self.bolt = [(random.randrange(100, W - 100), 0)]
+            for n in range(1, 7):
+                self.bolt.append((self.bolt[-1][0] + random.randint(-45, 45), n * 52))
+            if self.state == "sea" and random.random() < 0.6:
+                self.say("Un fulmine colpisce la nave!", 2)
+                self.damage_ship(6)
 
     def dash(self):
         if self.state == "island" and self.dash_cool <= 0:
@@ -750,8 +812,11 @@ class Game:
                 self.say("Nemici vicini: non puoi riposare.")
             else:
                 self.hp = 100
-                self.day = (int(self.day / DAY) + 1 + 0.1) * DAY
-                self.say("Hai riposato fino al mattino. Salute piena.")
+                if self.real_time:
+                    self.say("Hai riposato. Salute piena.")
+                else:
+                    self.day = (int(self.day / DAY) + (self.hour() >= 7) + 7 / 24) * DAY
+                    self.say("Hai riposato fino al mattino. Salute piena.")
                 self.save()
         elif what == "SCAVA":
             for key, p in self.digs:
@@ -805,6 +870,7 @@ class Game:
         mx, my = norm(kx, ky) if (kx or ky) else self.joy
         if mx or my:
             self.facing = norm(mx, my)
+        self.update_weather(dt)
         if self.state == "sea":
             self.update_sea(dt, mx, my)
             for w in self.wake:
@@ -822,12 +888,7 @@ class Game:
         self.update_bullets(dt)
 
     def update_sea(self, dt, mx, my):
-        self.weather_t -= dt
-        if self.weather_t <= 0:
-            self.weather = random.choices(list(WEATHER), weights=[35, 20, 20, 12, 13])[0]
-            self.weather_t = random.uniform(18, 35)
-            self.say(f"Il tempo cambia: {self.weather}")
-        speed, waves, danger = WEATHER[self.weather]
+        speed, waves, danger = self.wx["speed"], self.wx["waves"], self.wx["danger"]
         old = tuple(self.ship)
         self.ship[0] += mx * 190 * speed * dt + math.sin(self.time * 1.3) * waves * dt
         self.ship[1] += my * 190 * speed * dt + math.cos(self.time * 1.7) * waves * dt
@@ -837,9 +898,6 @@ class Game:
             if dist(self.ship, p) < r + 15:
                 dx, dy = norm(old[0] - p[0], old[1] - p[1])
                 self.ship = [p[0] + dx * (r + 16), p[1] + dy * (r + 16)]
-        if self.weather == "TEMPESTA" and random.random() < dt * 0.12:
-            self.say("Un fulmine colpisce la nave!", 2)
-            self.damage_ship(6)
         if self.safe <= 0 and len(self.monsters) < 3 and random.random() < dt * 0.09 * danger:
             kind, hp, spd, dmg = random.choices(
                 [("squalo", 2, 120, 8), ("serpente", 3, 100, 12), ("kraken", 6, 60, 20)],
@@ -934,7 +992,7 @@ class Game:
             d = dist(n["p"], self.pos)
             n["cd"] -= dt
             n["t"] -= dt
-            sight = 250 if self.phase() > 0.66 else 340
+            sight = 250 if self.is_night() or self.wx["fog"] > 0.5 else 340
             if d < sight and not n["see"] and self.safe <= 0:
                 self.note(n["p"], "!", RED)
             n["see"] = d < sight and self.safe <= 0
@@ -989,6 +1047,12 @@ class Game:
 
     # ---------- disegno
     # ---------- grafica: sprite preparati una volta sola (piu veloce sul telefono)
+    def latest(self, slot, key, make):
+        """Come cached, ma tiene in memoria solo l'ultima versione."""
+        if self.cache.get(slot, (None,))[0] != key:
+            self.cache[slot] = (key, make())
+        return self.cache[slot][1]
+
     def cached(self, key, make):
         if key not in self.cache:
             self.cache[key] = make()
@@ -1004,7 +1068,7 @@ class Game:
             for y in range(0, H, 4):
                 pygame.draw.rect(g, mix(top, bottom, y / H), (0, y, W, 4))
             return g
-        return self.cached(("grad", top, bottom), make)
+        return self.latest("grad", (top, bottom), make)
 
     def ellipse_a(self, color, rect):
         """Ellisse semitrasparente (ombre, schiuma)."""
@@ -1057,12 +1121,15 @@ class Game:
 
     def reflection(self):
         """Colore del riflesso del sole (o della luna) secondo l'ora."""
-        f = self.phase()
-        if f > 0.66:
-            return (34, 52, 92)
-        if f > 0.5:
-            return (115, 62, 18)
-        return (62, 58, 36)
+        h = self.hour()
+        if self.is_night():
+            base = (34, 52, 92)              # luna
+        elif h < 8.5 or h >= 17:
+            base = (115, 62, 18)             # alba e tramonto
+        else:
+            base = (62, 58, 36)
+        clear = int(max(0, 1 - self.wx["cloud"]) * 5 + 0.5) / 5
+        return tuple(int(c * clear) for c in base)
 
     def water(self, cx, cy, top, bottom, amp):
         s, t = self.screen, self.time
@@ -1078,7 +1145,7 @@ class Game:
             for x in range(ox, W, size):
                 for y in range(oy, H, size):
                     s.blit(img, (x, y))
-        if self.state == "sea" and self.weather in ("Pioggia", "Nebbia", "TEMPESTA"):
+        if self.wx["cloud"] > 0.75 or self.wx["fog"] > 0.6:
             return        # cielo coperto: niente riflessi
         lean = self.sun()[0]
         color = self.reflection()
@@ -1087,7 +1154,7 @@ class Game:
         def make():
             g = pygame.transform.smoothscale(self.glow(100, color), (760, 520))
             return g
-        s.blit(self.cached(("shine", color), make), (sx - 380, -250), special_flags=pygame.BLEND_RGB_ADD)
+        s.blit(self.latest("shine", color, make), (sx - 380, -250), special_flags=pygame.BLEND_RGB_ADD)
         spark = mix(color, WHITE, 0.75)
         rng = random.Random(9)
         for _ in range(70):      # scintillio lungo la scia di luce
@@ -1353,19 +1420,20 @@ class Game:
 
     def sun(self):
         """(inclinazione, lunghezza) delle ombre secondo l'ora."""
-        f = self.phase()
-        if f > 0.66:
-            return 1, 1
-        x = clamp((f - 0.33) / 0.33, -1, 1)          # -1 mattino, 1 sera
+        if self.is_night():
+            return 1, 1                              # luna
+        x = clamp((self.hour() - 12.5) / 6, -1, 1)   # -1 alba, 1 tramonto
         return int(round(x * 3)), int(round(1 + abs(x) * 2))
 
     def tree_shadow(self, kind):
         lean, length = self.sun()
         tw, th, base = self.TREE_W, self.TREE_H, self.TREE_BASE
 
+        soft = self.wx["cloud"] > 0.55         # cielo coperto: ombre tenui
+
         def make():
             sil = self.tree_sprite(kind).copy()
-            sil.fill((0, 0, 0, 100), special_flags=pygame.BLEND_RGBA_MULT)
+            sil.fill((0, 0, 0, 45 if soft else 105), special_flags=pygame.BLEND_RGBA_MULT)
             k = 0.22 + 0.09 * length
             h = int(th * k)
             flat = pygame.transform.smoothscale(sil, (tw, h))
@@ -1374,7 +1442,7 @@ class Game:
                 off = 130 + int(lean * (h - y) * 0.45)
                 out.blit(flat, (off, y), (0, y, tw, 3))
             return out, int(base * k)
-        return self.cached(("shadow", kind, lean, length), make)
+        return self.cached(("shadow", kind, lean, length, soft), make)
 
     def glow(self, radius, color):
         def make():
@@ -1387,11 +1455,75 @@ class Game:
         return self.cached(("glow", radius, color), make)
 
     def sky_color(self):
-        f = self.phase()
+        h = self.hour()
+        col = SKY[0][1]
         for (a, ca), (b, cb) in zip(SKY, SKY[1:]):
-            if f <= b:
-                return mix(ca, cb, (f - a) / (b - a))
-        return SKY[0][1]
+            if a <= h <= b:
+                col = mix(ca, cb, (h - a) / (b - a))
+                break
+        grey = (col[0] * 0.64, col[1] * 0.69, col[2] * 0.8)      # nuvole: luce fredda e scura
+        col = mix(col, grey, max(0, self.wx["cloud"] - 0.15))
+        if self.flash > 0:
+            col = mix(col, (255, 255, 255), self.flash * 3)
+        return col
+
+    # ---------- atmosfera: ombre delle nuvole, pioggia, nebbia, lucciole
+    def cloud_shadows(self, cx, cy):
+        cloud = self.wx["cloud"]
+        if not 0.12 < cloud < 0.9 or self.is_night():
+            return
+
+        def make():
+            g = self.layer(520, 300)
+            rng = random.Random(5)
+            for _ in range(26):
+                x, y = rng.randint(100, 420), rng.randint(80, 220)
+                w, h = rng.randint(90, 190), rng.randint(60, 130)
+                puff = self.layer(w, h)
+                pygame.draw.ellipse(puff, (10, 20, 45, 14), (0, 0, w, h))
+                g.blit(puff, (x - w // 2, y - h // 2))
+            return g
+        img = self.cached("cloud", make)
+        for k in range(4):
+            x = (k * 640 + self.time * 22 - cx) % 2200 - 600
+            y = (k * 397 + self.time * 7 - cy) % 1300 - 380
+            self.screen.blit(img, (int(x), int(y)))
+
+    def atmosphere(self, px, py):
+        """Effetti del tempo davanti alla scena; (px, py) = punto di vista."""
+        s, rain, fog = self.screen, self.wx["rain"], self.wx["fog"]
+        if fog > 0.03:
+            def make():
+                f = self.layer(W * 2, H * 2)
+                f.fill((200, 207, 212, 215))
+                for k in range(12):
+                    pygame.draw.circle(f, (200, 207, 212, 205 - k * 18), (W, H), 300 - k * 14)
+                return f
+            veil = self.cached("fog", make)
+            shade = self.sky_color()
+            veil.set_alpha(int(min(1, fog) * (255 if shade[0] > 180 else 150)))
+            s.blit(veil, (px - W, py - H))
+        if rain > 0.03:
+            slant = 4 + int(self.wx["waves"] / 8)
+            for _ in range(int(rain * 190)):
+                x, y = random.randrange(W), random.randrange(H)
+                pygame.draw.line(s, (172, 194, 226), (x, y), (x - slant, y + 20), 1)
+            for _ in range(int(rain * 35)):         # gocce che rimbalzano
+                x, y = random.randrange(W), random.randrange(H)
+                pygame.draw.line(s, (205, 225, 245), (x - 3, y), (x + 3, y), 1)
+        if self.flash > 0.22:
+            pygame.draw.lines(s, (255, 250, 190), False, self.bolt, 6)
+            pygame.draw.lines(s, WHITE, False, self.bolt, 2)
+
+    def fireflies(self, cx, cy):
+        if not self.is_night() or self.wx["rain"] > 0.1:
+            return
+        for k in range(46):
+            x = (k * 263 + math.sin(self.time * 0.6 + k) * 60 - cx) % (W + 200) - 100
+            y = (k * 149 + math.cos(self.time * 0.8 + k * 2) * 40 - cy) % (H + 150) - 70
+            if math.sin(self.time * 2.5 + k * 1.7) > -0.2:
+                self.ellipse_a((190, 255, 100, 55), (x - 5, y - 5, 11, 11))
+                pygame.draw.circle(self.screen, (235, 255, 150), (int(x), int(y)), 2)
 
     def lighting(self, lights):
         """Moltiplica la scena per la luce del momento; lights = [(x, y, raggio, colore)]."""
@@ -1487,18 +1619,20 @@ class Game:
         flip = fx < -0.01
         ang = math.degrees(math.atan2(fy, abs(fx)))       # -90 su, 0 destra, 90 giu
         col = 4 if ang < -67 else 3 if ang < -22 else 0 if ang < 22 else 1 if ang < 67 else 2
-        rough = 2 if WEATHER[self.weather][1] < 20 else 5
+        rough = 2 + int(min(self.wx["waves"], 45) / 15)
         self.floating(("nave", col, flip), self.critter("nave", col, flip), int(x), int(y) + 20,
                       0.18, (40, 140, 190), 0, rough)
 
     def draw_sea(self):
         s = self.screen
-        storm = self.weather == "TEMPESTA"
-        top, bottom = {"TEMPESTA": ((24, 40, 64), (10, 24, 46)), "Pioggia": ((52, 98, 132), (28, 64, 100)),
-                       "Nebbia": ((110, 145, 158), (80, 115, 132))}.get(self.weather, ((40, 150, 200), (16, 84, 140)))
+        cloud = int(self.wx["cloud"] * 20) / 20
+        fog = int(self.wx["fog"] * 20) / 20
+        storm = max(0, cloud - 0.75) * 4
+        top = mix(mix(mix((40, 150, 200), (62, 108, 140), cloud), (24, 40, 64), storm), (110, 145, 158), fog)
+        bottom = mix(mix(mix((16, 84, 140), (32, 70, 105), cloud), (10, 24, 46), storm), (80, 115, 132), fog)
         cx = clamp(self.ship[0] - W / 2, 0, SEA_W - W)
         cy = clamp(self.ship[1] - H / 2, 0, SEA_H - H)
-        self.water(cx, cy, top, bottom, 3 + WEATHER[self.weather][1] / 6)
+        self.water(cx, cy, top, bottom, 3 + self.wx["waves"] / 6)
         for i, (name, p, r, need, _) in enumerate(ISLANDS):
             x, y = int(p[0] - cx), int(p[1] - cy)
             if -r * 2 < x < W + r * 2 and -r * 2 < y < H + r * 2:
@@ -1518,28 +1652,11 @@ class Game:
             rad = int(5 + age * 16)
             pygame.draw.circle(s, mix((225, 245, 250), top, age / 1.2), (int(px - cx), int(py - cy)), rad, 2)
         self.draw_ship(x, y)
+        self.cloud_shadows(cx, cy)
         self.draw_shots(cx, cy, x, y)
         self.draw_parts(cx, cy)
         self.lighting([(x, y - 20, 240, (190, 160, 110))])
-        if self.weather in ("Pioggia", "TEMPESTA"):
-            for _ in range(180 if storm else 80):
-                rx, ry = random.randrange(W), random.randrange(H)
-                pygame.draw.line(s, (175, 195, 225), (rx, ry), (rx - 6, ry + 20), 1)
-        if self.weather == "Nebbia":
-            def make():
-                fog = self.layer(W * 2, H * 2)
-                fog.fill((200, 207, 212, 215))
-                for k in range(12):
-                    pygame.draw.circle(fog, (200, 207, 212, 205 - k * 18), (W, H), 280 - k * 13)
-                return fog
-            s.blit(self.cached("fog", make), (x - W, y - H))
-        if storm and random.random() < 0.02:
-            bx = random.randrange(100, W - 100)
-            bolt = [(bx, 0)]
-            for k in range(1, 7):
-                bolt.append((bx + random.randint(-40, 40), k * 55))
-            s.fill((215, 220, 255))
-            pygame.draw.lines(s, (255, 250, 180), False, bolt, 6)
+        self.atmosphere(x, y)
 
     def draw_monster(self, m, x, y):
         kind = m["kind"]
@@ -1724,6 +1841,7 @@ class Game:
                 self.ellipse_a((0, 0, 0, 55), (gx + 40 + lean * 40, gy + 90, 30, 10))
                 s.blit(self.critter("gabbiano", col), (gx - 32, gy - 30))
 
+        self.cloud_shadows(cx, cy)
         flick = int(math.sin(t * 9) * 6)
         fx, fy = sc(self.camp)
         lights = [(x, y - 10, 220, (170, 150, 110)), (fx, fy - 10, 260 + flick * 4, (230, 140, 60)),
@@ -1732,6 +1850,8 @@ class Game:
         lights += [(b["p"][0] - cx, b["p"][1] - cy, 80, (200, 160, 80)) for b in self.bullets]
         self.lighting([(a, b, (r // 4) * 4, c) for a, b, r, c in lights
                        if -r < a < W + r and -r < b < H + r])
+        self.fireflies(cx, cy)
+        self.atmosphere(x, y)
         arrow_y = y - 74 + int(math.sin(t * 5) * 3)
         arrow = [(x - 9, arrow_y - 8), (x + 9, arrow_y - 8), (x, arrow_y + 4)]
         pygame.draw.polygon(s, GOLD, arrow)
@@ -1847,9 +1967,21 @@ class Game:
         for k in range(len(ISLANDS)):
             c = (490 + k * 23, 26 + (k % 2) * 24)
             pygame.draw.circle(s, (80, 230, 240) if k < len(self.seals) else (75, 62, 50), c, 9)
-        if self.state == "sea":
-            pygame.draw.rect(s, (35, 24, 16), (700, 12, 120, 46), border_radius=12)
-            self.text(self.weather, 760, 35, 26, center=True)
+        pygame.draw.rect(s, (35, 24, 16), (696, 8, 128, 60), border_radius=14)
+        pygame.draw.rect(s, (215, 170, 80), (696, 8, 128, 60), 2, border_radius=14)
+        if self.is_night():
+            pygame.draw.circle(s, (220, 228, 250), (720, 26), 10)
+            pygame.draw.circle(s, (35, 24, 16), (726, 22), 9)
+        else:
+            pygame.draw.circle(s, GOLD, (720, 26), 9)
+            for k in range(8):
+                c, sn = math.cos(k * 0.785), math.sin(k * 0.785)
+                pygame.draw.line(s, GOLD, (720 + c * 11, 26 + sn * 11), (720 + c * 15, 26 + sn * 15), 2)
+        if self.wx["cloud"] > 0.5:
+            for dx, dy, r in ((-3, 5, 6), (5, 3, 8), (12, 6, 5)):
+                pygame.draw.circle(s, (175, 185, 200), (720 + dx, 26 + dy), r)
+        self.text(self.clock_text(), 776, 27, 34, center=True)
+        self.text(self.weather, 760, 53, 23, (255, 225, 160), center=True)
         self.button(self.B_MAP, "MAPPA", 30)
 
         def pad():
@@ -1897,6 +2029,8 @@ class Game:
         self.wrapped("Esplora, risolvi gli enigmi e trova il tesoro del Re Perduto.", W // 2, 160, 700, 32)
         self.button(pygame.Rect(330, 260, 300, 70), "NUOVA PARTITA")
         self.button(pygame.Rect(330, 350, 300, 70), "CONTINUA")
+        self.button(pygame.Rect(300, 440, 360, 56),
+                    "ORARIO: TELEFONO" if self.real_time else "ORARIO: DEL GIOCO", 30)
 
     def draw(self):
         s = self.screen
@@ -1969,8 +2103,12 @@ class Game:
                 self.state = "sea"
                 self.safe = 6
                 self.say("Naviga fino a un'isola e premi SBARCA", 5)
+            elif pygame.Rect(300, 440, 360, 56).collidepoint(p):
+                self.real_time = not self.real_time
+                self.choice = self.real_time
             elif pygame.Rect(330, 350, 300, 70).collidepoint(p):
                 if self.load():
+                    self.real_time = getattr(self, "choice", self.real_time)
                     self.state, self.safe = "sea", 5
                 else:
                     self.say("Nessun salvataggio trovato")
