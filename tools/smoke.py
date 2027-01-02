@@ -44,6 +44,8 @@ frame(steps=2)
 assert g.context() == "SBARCA", g.context()
 g.click(1, g.B_CONTEXT.center)
 assert g.state == "island"
+assert g.cache["solid"], "nessun riquadro di terra piena"
+print("::notice::riquadri di terra piena:", len(g.cache["solid"]))
 frame("4_isola", 60)
 g.click(1, (700, 270))
 key(pygame.K_LSHIFT)

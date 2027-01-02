@@ -409,6 +409,7 @@ class Game:
                 ctypes.windll.user32.SetProcessDPIAware()
             except (AttributeError, OSError):
                 pass
+        os.environ.setdefault("SDL_RENDER_SCALE_QUALITY", "linear")
         pygame.init()
         try:
             pygame.mixer.quit()
@@ -416,7 +417,7 @@ class Game:
             pass
         self.touch_ui = ANDROID
         self.fullscreen = True
-        self.window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        self.window = self.open_window()
         pygame.display.set_caption("Isole dei Sigilli")
         self.screen = pygame.Surface((W, H))
         self.clock = pygame.time.Clock()
@@ -616,6 +617,7 @@ class Game:
             big = pygame.transform.smoothscale(small, (len(fine[0]) * GRID // 2, len(fine) * GRID // 2))
             self.decorate(big, i)
             self.cache["ground_id"], self.cache["ground"] = i, big
+            self.cache["solid"] = self.solid_cells(big)
         self.pos = [self.dock[0], self.dock[1] - 50]
         self.cam = [clamp(self.pos[0] - W / 2, 0, ISLE_W - W), clamp(self.pos[1] - H / 2, 0, ISLE_H - H)]
         self.bullets, self.spears = [], []
@@ -901,8 +903,9 @@ class Game:
             self.update_island(dt, mx, my)
             if self.state == "island":   # camera morbida che guarda avanti
                 k = min(1, dt * 5)
-                self.cam[0] += (clamp(self.pos[0] + self.facing[0] * 90 - W / 2, 0, ISLE_W - W) - self.cam[0]) * k
-                self.cam[1] += (clamp(self.pos[1] + self.facing[1] * 60 - H / 2, 0, ISLE_H - H) - self.cam[1]) * k
+                ahead = 30 if self.touch_ui else 90   # col joystick meno ondeggio
+                self.cam[0] += (clamp(self.pos[0] + self.facing[0] * ahead - W / 2, 0, ISLE_W - W) - self.cam[0]) * k
+                self.cam[1] += (clamp(self.pos[1] + self.facing[1] * ahead * 2 / 3 - H / 2, 0, ISLE_H - H) - self.cam[1]) * k
         self.update_bullets(dt)
 
     def update_sea(self, dt, mx, my):
@@ -1723,6 +1726,23 @@ class Game:
         self.ellipse_a((0, 0, 0, 80), (x - 18, y + 12, 36, 12))
         s.blit(img, (x - 50, y + 19 - 86 - bob))
 
+    CELL = 80
+
+    def solid_cells(self, ground):
+        """Riquadri del terreno senza trasparenze: li sotto il mare non si vede."""
+        if not hasattr(pygame, "mask"):
+            return set()
+        n = self.CELL
+        mask = pygame.mask.from_surface(ground, 254)
+        full = pygame.mask.Mask((n, n), fill=True)
+        return {(x, y) for x in range(ground.get_width() // n) for y in range(ground.get_height() // n)
+                if mask.overlap_area(full, (x * n, y * n)) == n * n}
+
+    def all_land(self, cx, cy):
+        solid, n = self.cache.get("solid", ()), self.CELL
+        return all((x, y) in solid for x in range(cx // n, (cx + W - 1) // n + 1)
+                   for y in range(cy // n, (cy + H - 1) // n + 1))
+
     def draw_island(self):
         s, t = self.screen, self.time
         sh = max(0, self.shake) * 18
@@ -1735,7 +1755,8 @@ class Game:
         def seen(x, y, m=90):
             return -m < x < W + m and -m < y < H + m + 90
 
-        self.water(cx, cy, (34, 132, 184), (20, 100, 156), 3)
+        if not self.all_land(cx, cy):
+            self.water(cx, cy, (34, 132, 184), (20, 100, 156), 3)
         s.blit(self.cache["ground"], (0, 0), (cx, cy, W, H))
         for p, age in self.steps:
             x, y = sc(p)
@@ -2218,6 +2239,17 @@ class Game:
         else:
             self.fire(self.aim_point(p))
 
+    def open_window(self):
+        if ANDROID:
+            # SCALED: si disegna a 960x540 e l'ingrandimento lo fa la scheda grafica
+            flags = pygame.FULLSCREEN | getattr(pygame, "SCALED", 0)
+            for extra in ({"vsync": 1}, {}):
+                try:
+                    return pygame.display.set_mode((W, H), flags, **extra)
+                except (pygame.error, TypeError):
+                    pass
+        return pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+
     def toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
         if self.fullscreen:
@@ -2229,7 +2261,8 @@ class Game:
         k, ox, oy = self.viewport()
         scale = pygame.transform.scale if ANDROID else pygame.transform.smoothscale
         self.window.fill(BLACK)
-        self.window.blit(scale(self.screen, (int(W * k), int(H * k))), (ox, oy))
+        size = (int(W * k), int(H * k))
+        self.window.blit(self.screen if size == (W, H) else scale(self.screen, size), (ox, oy))
         pygame.display.flip()
 
     def close(self):
@@ -2295,14 +2328,24 @@ class Game:
         sys.exit()
 
     def run(self):
+        fps, load, recent = 60, 0.0, []
         while True:
-            dt = min(self.clock.tick(60) / 1000, 0.05)
+            dt = min(self.clock.tick(fps) / 1000, 0.05)
+            recent = (recent + [dt])[-6:]
+            dt = sum(recent) / len(recent)      # movimento senza sussulti
+            start = time.perf_counter()
             for e in pygame.event.get():
                 if e.type == pygame.QUIT:
                     self.close()
                 self.handle(e)
             self.update(dt)
             self.draw()
+            # se il telefono non regge i 60, meglio 30 regolari che 40 a scatti
+            load += (time.perf_counter() - start - load) * 0.05
+            if load > 0.015:
+                fps = 30
+            elif load < 0.010:
+                fps = 60
             self.present()
 
 
