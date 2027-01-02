@@ -19,13 +19,18 @@ def frame(name=None, steps=10):
         g.draw()
         g.present()
     if name:
-        pygame.image.save(g.screen, f"anteprime/{name}.png")
+        pygame.image.save(g.window, f"anteprime/{name}.png")
 
 
 def key(k):
     g.handle(pygame.event.Event(pygame.KEYDOWN, key=k))
 
 
+for res in g.resolutions:          # il pulsante gira tra tutte le risoluzioni
+    g.press(1, g.B_RES.center)
+    frame(steps=1)
+while g.view != g.resolutions[-1]:
+    g.press(1, g.B_RES.center)
 frame("1_menu")
 g.press(1, (480, 295))
 assert g.state == "sea"

@@ -16,7 +16,9 @@ import time
 
 import pygame
 
-W, H = 960, 540
+W, H = 960, 540        # area visibile: su PC cambia con la risoluzione scelta
+UW, UH = 960, 540      # menu, indicatori e pulsanti
+RESOLUTIONS = [(960, 540), (1280, 720), (1600, 900), (1920, 1080)]
 SEA_W, SEA_H = 5600, 4000
 ISLE_W, ISLE_H = 2800, 2200
 GRID = 10              # pixel per cella del terreno
@@ -400,6 +402,7 @@ class Game:
     B_MAP = pygame.Rect(830, 12, 115, 46)
     B_EXIT = pygame.Rect(790, 20, 150, 56)       # ESCI, nel menu iniziale
     B_CONTEXT = pygame.Rect(360, 462, 240, 50)   # azione, con mouse e tastiera
+    B_RES = pygame.Rect(20, 12, 270, 42)         # risoluzione, nel menu (solo PC)
 
     def __init__(self):
         os.environ.setdefault("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight")
@@ -417,9 +420,16 @@ class Game:
             pass
         self.touch_ui = ANDROID
         self.fullscreen = True
+        try:
+            info = pygame.display.Info()
+            screen_w, screen_h = info.current_w, info.current_h
+        except (AttributeError, pygame.error):
+            screen_w, screen_h = 1920, 1080
+        self.resolutions = [r for r in RESOLUTIONS if r[0] <= screen_w and r[1] <= screen_h] or RESOLUTIONS[:1]
         self.window = self.open_window()
         pygame.display.set_caption("Isole dei Sigilli")
         self.screen = pygame.Surface((W, H))
+        self.later = None          # su PC: testi da scrivere alla risoluzione della finestra
         self.clock = pygame.time.Clock()
         self.fonts = {}
         self.cache = {}
@@ -430,7 +440,42 @@ class Game:
         self.state = "menu"
         self.toast, self.toast_t = "", 0
         self.puzzle = None
+        self.view = (UW, UH)
+        if not ANDROID:
+            self.ui = self.layer(UW, UH)
+            self.set_resolution(self.load_resolution())
         self.new_game()
+
+    # ---------- risoluzione (solo PC)
+    def options_file(self):
+        return os.path.join(os.path.dirname(SAVE_FILE), "opzioni.json")
+
+    def load_resolution(self):
+        try:
+            with open(self.options_file()) as f:
+                res = tuple(json.load(f)["risoluzione"])
+        except (OSError, ValueError, KeyError, TypeError):
+            res = (1280, 720)
+        return res if res in self.resolutions else self.resolutions[-1]
+
+    def set_resolution(self, res):
+        self.view = res
+        self.world = pygame.Surface(res)
+        for key in ("grad", "lightmap", "fog"):     # immagini grandi quanto lo schermo
+            self.cache.pop(key, None)
+
+    def next_resolution(self):
+        i = self.resolutions.index(self.view)
+        self.set_resolution(self.resolutions[(i + 1) % len(self.resolutions)])
+        try:
+            with open(self.options_file(), "w") as f:
+                json.dump({"risoluzione": self.view}, f)
+        except OSError:
+            pass
+
+    def set_view(self, size):
+        global W, H
+        W, H = size
 
     # ---------- dati e salvataggio
     def new_game(self):
@@ -488,6 +533,9 @@ class Game:
     def text(self, t, x, y, size=30, color=WHITE, center=False):
         if not self.touch_ui and isinstance(t, str):
             t = t.replace("Tocca", "Clicca").replace("tocca", "clicca").replace("premi SBARCA", "premi E")
+        if self.later is not None:
+            self.later.append((str(t), x, y, size, color, center))
+            return
         img = self.font(size).render(str(t), True, color)
         r = img.get_rect(center=(x, y)) if center else img.get_rect(topleft=(x, y))
         self.screen.blit(img, r)
@@ -513,8 +561,10 @@ class Game:
 
     # ---------- isole
     def loading(self, msg):
+        if self.later is not None:
+            self.later.clear()
         self.screen.fill((14, 40, 66))
-        self.text(msg, W // 2, H // 2, 44, GOLD, center=True)
+        self.text(msg, UW // 2, UH // 2, 44, GOLD, center=True)
         self.present()
         pygame.event.pump()
 
@@ -857,6 +907,13 @@ class Game:
 
     # ---------- aggiornamento
     def update(self, dt):
+        self.set_view(self.view)      # telecamera e meteo usano l'area visibile
+        try:
+            self.step(dt)
+        finally:
+            self.set_view((UW, UH))
+
+    def step(self, dt):
         self.toast_t -= dt
         if self.state == "menu":
             self.time += dt
@@ -1170,7 +1227,7 @@ class Game:
             return        # cielo coperto: niente riflessi
         lean = self.sun()[0]
         color = self.reflection()
-        sx = 480 + lean * 90
+        sx = W / 2 + lean * 90
 
         def make():
             g = pygame.transform.smoothscale(self.glow(100, color), (760, 520))
@@ -2089,13 +2146,34 @@ class Game:
         self.button(pygame.Rect(300, 440, 360, 56),
                     ("ORARIO: TELEFONO" if self.touch_ui else "ORARIO: DEL PC") if self.real_time else "ORARIO: DEL GIOCO", 30)
         self.button(self.B_EXIT, "ESCI", 36)
+        if not ANDROID:
+            self.button(self.B_RES, "RISOLUZIONE: %dx%d" % self.view, 26)
         if not self.touch_ui:
             self.text("F11: finestra / schermo intero     ESC: esci", W // 2, 522, 24, center=True)
 
+    def draw_world(self):
+        self.draw_sea() if self.state == "sea" else self.draw_island()
+
     def draw(self):
+        if ANDROID:
+            if self.state in ("sea", "island"):
+                self.draw_world()
+            self.draw_front()
+            return
+        if self.state in ("sea", "island"):
+            self.set_view(self.view)
+            self.screen, self.later = self.world, None
+            try:
+                self.draw_world()
+            finally:
+                self.set_view((UW, UH))
+        self.screen, self.later = self.ui, []
+        self.ui.fill((0, 0, 0, 0))
+        self.draw_front()
+
+    def draw_front(self):
         s = self.screen
         if self.state in ("sea", "island"):
-            self.draw_sea() if self.state == "sea" else self.draw_island()
             self.draw_hud()
         elif self.state == "puzzle":
             self.puzzle.draw(s)
@@ -2135,13 +2213,15 @@ class Game:
         if self.toast_t > 0 and self.state in ("sea", "island", "menu"):
             pygame.draw.rect(s, (35, 24, 16), (180, 75, 600, 40), border_radius=12)
             pygame.draw.rect(s, (215, 170, 80), (180, 75, 600, 40), 2, border_radius=12)
+            if self.later is not None:     # niente scritte sopra il messaggio
+                self.later = [q for q in self.later if not (180 < q[1] < 780 and 75 < q[2] < 115)]
             self.text(self.toast, W // 2, 95, 28, center=True)
 
     # ---------- input
     def viewport(self):
         ww, wh = self.window.get_size()
-        k = min(ww / W, wh / H)
-        return k, (ww - W * k) / 2, (wh - H * k) / 2
+        k = min(ww / UW, wh / UH)
+        return k, (ww - UW * k) / 2, (wh - UH * k) / 2
 
     def to_logical(self, x, y):
         k, ox, oy = self.viewport()
@@ -2160,6 +2240,8 @@ class Game:
         if st == "menu":
             if self.B_EXIT.collidepoint(p):
                 self.quit()
+            elif not ANDROID and self.B_RES.collidepoint(p):
+                self.next_resolution()
             elif pygame.Rect(330, 260, 300, 70).collidepoint(p):
                 self.new_game()
                 self.state = "sea"
@@ -2217,9 +2299,11 @@ class Game:
 
     def aim_point(self, p):
         """da coordinate dello schermo a coordinate del mare o dell'isola"""
+        vw, vh = self.view
+        p = (p[0] * vw / UW, p[1] * vh / UH)
         if self.state == "sea":
-            return (p[0] + clamp(self.ship[0] - W / 2, 0, SEA_W - W),
-                    p[1] + clamp(self.ship[1] - H / 2, 0, SEA_H - H))
+            return (p[0] + clamp(self.ship[0] - vw / 2, 0, SEA_W - vw),
+                    p[1] + clamp(self.ship[1] - vh / 2, 0, SEA_H - vh))
         return (p[0] + self.cam[0], p[1] + self.cam[1])
 
     def click(self, button, p):
@@ -2259,11 +2343,24 @@ class Game:
 
     def present(self):
         k, ox, oy = self.viewport()
-        scale = pygame.transform.scale if ANDROID else pygame.transform.smoothscale
+        size = (int(UW * k), int(UH * k))
         self.window.fill(BLACK)
-        size = (int(W * k), int(H * k))
-        self.window.blit(self.screen if size == (W, H) else scale(self.screen, size), (ox, oy))
+        if ANDROID:
+            self.window.blit(self.screen if size == (W, H) else pygame.transform.scale(self.screen, size), (ox, oy))
+        else:
+            if self.state in ("sea", "island") and self.screen is self.ui:
+                self.blit_scaled(self.world, size, (ox, oy))
+            self.blit_scaled(self.ui, size, (ox, oy))
+            for t, x, y, fs, color, center in self.later or ():
+                img = self.font(max(8, int(round(fs * k)))).render(t, True, color)
+                at = (int(ox + x * k), int(oy + y * k))
+                self.window.blit(img, img.get_rect(center=at) if center else img.get_rect(topleft=at))
         pygame.display.flip()
+
+    def blit_scaled(self, img, size, at):
+        if img.get_size() != size:
+            img = pygame.transform.smoothscale(img, size)
+        self.window.blit(img, at)
 
     def close(self):
         """chiusura della finestra: prima salva la partita in corso"""
