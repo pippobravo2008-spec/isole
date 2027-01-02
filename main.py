@@ -1,7 +1,9 @@
 """ISOLE DEI SIGILLI - avventura per Android (pygame / Pydroid 3).
 
 Comandi touch: joystick a sinistra, FUOCO / LAMA / AZIONE a destra.
-Su PC: WASD o frecce, SPAZIO spara, X lama, E azione, M mappa, ESC indietro.
+Su PC (schermo intero): WASD o frecce per muoversi, click sinistro spara verso il mouse,
+click destro lama, SPAZIO spara, X lama, Z o SHIFT schiva, E azione, M mappa,
+ESC indietro, F11 finestra/schermo intero.
 """
 import base64
 import io
@@ -24,6 +26,11 @@ ISLE_C = (ISLE_W / 2, ISLE_H / 2)
 # nell'APK salva nella cartella privata, che resta anche dopo un aggiornamento
 SAVE_DIR = ((os.environ.get("ANDROID_PRIVATE") if "ANDROID_ARGUMENT" in os.environ else None)
             or os.path.dirname(os.path.abspath(__file__)))
+ANDROID = "ANDROID_ARGUMENT" in os.environ or "ANDROID_ROOT" in os.environ
+if sys.platform == "win32" and getattr(sys, "frozen", False):
+    # l'exe si scompatta in una cartella temporanea: il salvataggio va in AppData
+    SAVE_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "IsoleDeiSigilli")
+    os.makedirs(SAVE_DIR, exist_ok=True)
 SAVE_FILE = os.path.join(SAVE_DIR, "salvataggio.json")
 
 WHITE = (245, 245, 235)
@@ -391,17 +398,25 @@ class Game:
     B_ACT = (860, 300)
     B_DASH = (650, 490)
     B_MAP = pygame.Rect(830, 12, 115, 46)
+    B_EXIT = pygame.Rect(790, 20, 150, 56)       # ESCI, nel menu iniziale
+    B_CONTEXT = pygame.Rect(360, 462, 240, 50)   # azione, con mouse e tastiera
 
     def __init__(self):
         os.environ.setdefault("SDL_IOS_ORIENTATIONS", "LandscapeLeft LandscapeRight")
+        if sys.platform == "win32":
+            try:   # evita che Windows ingrandisca e sfochi la finestra
+                import ctypes
+                ctypes.windll.user32.SetProcessDPIAware()
+            except (AttributeError, OSError):
+                pass
         pygame.init()
         try:
             pygame.mixer.quit()
         except pygame.error:
             pass
-        android = "ANDROID_ARGUMENT" in os.environ or "ANDROID_ROOT" in os.environ
-        flags = pygame.FULLSCREEN if android else pygame.RESIZABLE
-        self.window = pygame.display.set_mode((0, 0) if android else (W, H), flags)
+        self.touch_ui = ANDROID
+        self.fullscreen = True
+        self.window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
         pygame.display.set_caption("Isole dei Sigilli")
         self.screen = pygame.Surface((W, H))
         self.clock = pygame.time.Clock()
@@ -470,6 +485,8 @@ class Game:
         return self.fonts[size]
 
     def text(self, t, x, y, size=30, color=WHITE, center=False):
+        if not self.touch_ui and isinstance(t, str):
+            t = t.replace("Tocca", "Clicca").replace("tocca", "clicca").replace("premi SBARCA", "premi E")
         img = self.font(size).render(str(t), True, color)
         r = img.get_rect(center=(x, y)) if center else img.get_rect(topleft=(x, y))
         self.screen.blit(img, r)
@@ -495,12 +512,9 @@ class Game:
 
     # ---------- isole
     def loading(self, msg):
-        k, ox, oy = self.viewport()
         self.screen.fill((14, 40, 66))
         self.text(msg, W // 2, H // 2, 44, GOLD, center=True)
-        self.window.fill(BLACK)
-        self.window.blit(pygame.transform.scale(self.screen, (int(W * k), int(H * k))), (ox, oy))
-        pygame.display.flip()
+        self.present()
         pygame.event.pump()
 
     def height(self, p):
@@ -747,7 +761,7 @@ class Game:
         self.death_msg = why
         self.save()
 
-    def fire(self):
+    def fire(self, aim=None):
         if self.state not in ("sea", "island") or self.cool > 0:
             return
         if self.ammo <= 0:
@@ -759,7 +773,11 @@ class Game:
         targets = self.monsters if self.state == "sea" else self.natives
         d = self.facing
         self.burst((me[0] + d[0] * 32, me[1] + d[1] * 32), (255, 200, 90), 6, 90)
-        if targets:   # mira assistita: comodo con il touch
+        if aim:       # mouse: si spara dove si clicca
+            d = norm(aim[0] - me[0], aim[1] - me[1])
+            if d != (0, 0):
+                self.facing = d
+        elif targets:   # mira assistita: comodo con il touch
             t = min(targets, key=lambda m: dist(m["p"], me))
             if dist(t["p"], me) < 420:
                 d = norm(t["p"][0] - me[0], t["p"][1] - me[1])
@@ -1984,6 +2002,10 @@ class Game:
         self.text(self.weather, 760, 53, 23, (255, 225, 160), center=True)
         self.button(self.B_MAP, "MAPPA", 30)
 
+        if not self.touch_ui:
+            self.draw_keys()
+            return
+
         def pad():
             p = self.layer(180, 180)
             pygame.draw.circle(p, (20, 20, 30, 80), (90, 90), 82)
@@ -2004,6 +2026,20 @@ class Game:
         label = self.context()
         if label:
             self.round_button(self.B_ACT, 55, label, (50, 150, 70))
+
+    def draw_keys(self):
+        label = self.context()
+        if label:
+            self.button(self.B_CONTEXT, "E  -  " + label, 30)
+
+        def bar():
+            p = self.layer(940, 24)
+            pygame.draw.rect(p, (20, 14, 10, 150), (0, 0, 940, 24), border_radius=10)
+            return p
+        self.screen.blit(self.cached("keys", bar), (10, 514))
+        dodge = "   Z/SHIFT: schiva" if self.state == "island" else ""
+        self.text("WASD/frecce: muovi   Click sinistro/SPAZIO: spara   Click destro/X: lama"
+                  + dodge + "   M: mappa   ESC: menu", W // 2, 526, 22, center=True)
 
     def draw_menu(self):
         s = self.screen
@@ -2030,7 +2066,10 @@ class Game:
         self.button(pygame.Rect(330, 260, 300, 70), "NUOVA PARTITA")
         self.button(pygame.Rect(330, 350, 300, 70), "CONTINUA")
         self.button(pygame.Rect(300, 440, 360, 56),
-                    "ORARIO: TELEFONO" if self.real_time else "ORARIO: DEL GIOCO", 30)
+                    ("ORARIO: TELEFONO" if self.touch_ui else "ORARIO: DEL PC") if self.real_time else "ORARIO: DEL GIOCO", 30)
+        self.button(self.B_EXIT, "ESCI", 36)
+        if not self.touch_ui:
+            self.text("F11: finestra / schermo intero     ESC: esci", W // 2, 522, 24, center=True)
 
     def draw(self):
         s = self.screen
@@ -2098,7 +2137,9 @@ class Game:
     def press(self, fid, p):
         st = self.state
         if st == "menu":
-            if pygame.Rect(330, 260, 300, 70).collidepoint(p):
+            if self.B_EXIT.collidepoint(p):
+                self.quit()
+            elif pygame.Rect(330, 260, 300, 70).collidepoint(p):
                 self.new_game()
                 self.state = "sea"
                 self.safe = 6
@@ -2153,7 +2194,55 @@ class Game:
         if self.fingers.pop(fid, None) == "joy":
             self.joy = (0.0, 0.0)
 
+    def aim_point(self, p):
+        """da coordinate dello schermo a coordinate del mare o dell'isola"""
+        if self.state == "sea":
+            return (p[0] + clamp(self.ship[0] - W / 2, 0, SEA_W - W),
+                    p[1] + clamp(self.ship[1] - H / 2, 0, SEA_H - H))
+        return (p[0] + self.cam[0], p[1] + self.cam[1])
+
+    def click(self, button, p):
+        """mouse su PC, senza comandi touch a schermo"""
+        if self.state not in ("sea", "island"):
+            if button == 1:
+                self.press("mouse", p)
+            return
+        if button == 3:
+            self.blade()
+        elif button != 1:
+            return
+        elif self.B_MAP.collidepoint(p):
+            self.back, self.state = self.state, "map"
+        elif self.context() and self.B_CONTEXT.collidepoint(p):
+            self.action()
+        else:
+            self.fire(self.aim_point(p))
+
+    def toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        if self.fullscreen:
+            self.window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            self.window = pygame.display.set_mode((1280, 720), pygame.RESIZABLE)
+
+    def present(self):
+        k, ox, oy = self.viewport()
+        scale = pygame.transform.scale if ANDROID else pygame.transform.smoothscale
+        self.window.fill(BLACK)
+        self.window.blit(scale(self.screen, (int(W * k), int(H * k))), (ox, oy))
+        pygame.display.flip()
+
+    def close(self):
+        """chiusura della finestra: prima salva la partita in corso"""
+        if self.state in ("sea", "island", "map", "puzzle"):
+            if self.isle is not None:
+                self.leave_island()
+            self.save()
+        self.quit()
+
     def handle(self, e):
+        if e.type == pygame.FINGERDOWN:
+            self.touch_ui = True
         if e.type in (pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP):
             ww, wh = self.window.get_size()
             p = self.to_logical(e.x * ww, e.y * wh)
@@ -2164,17 +2253,25 @@ class Game:
             else:
                 self.release(e.finger_id)
         elif e.type == pygame.MOUSEBUTTONDOWN and not getattr(e, "touch", False):
-            self.press("mouse", self.to_logical(*e.pos))
+            p = self.to_logical(*e.pos)
+            if self.touch_ui:
+                self.press("mouse", p)
+            else:
+                self.click(e.button, p)
         elif e.type == pygame.MOUSEMOTION and not getattr(e, "touch", False):
             self.move("mouse", self.to_logical(*e.pos))
         elif e.type == pygame.MOUSEBUTTONUP and not getattr(e, "touch", False):
             self.release("mouse")
         elif e.type == pygame.KEYDOWN:
-            if e.key == pygame.K_SPACE:
+            if not ANDROID:
+                self.touch_ui = False
+            if e.key == pygame.K_F11:
+                self.toggle_fullscreen()
+            elif e.key == pygame.K_SPACE:
                 self.fire()
             elif e.key == pygame.K_x:
                 self.blade()
-            elif e.key == pygame.K_z:
+            elif e.key in (pygame.K_z, pygame.K_LSHIFT, pygame.K_RSHIFT):
                 self.dash()
             elif e.key == pygame.K_e:
                 self.action()
@@ -2202,14 +2299,11 @@ class Game:
             dt = min(self.clock.tick(60) / 1000, 0.05)
             for e in pygame.event.get():
                 if e.type == pygame.QUIT:
-                    self.quit()
+                    self.close()
                 self.handle(e)
             self.update(dt)
             self.draw()
-            k, ox, oy = self.viewport()
-            self.window.fill(BLACK)
-            self.window.blit(pygame.transform.scale(self.screen, (int(W * k), int(H * k))), (ox, oy))
-            pygame.display.flip()
+            self.present()
 
 
 # ---------------------------------------------------------------- IMMAGINI (atlante PNG)
